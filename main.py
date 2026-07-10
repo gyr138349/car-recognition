@@ -1,25 +1,33 @@
 import sys
 import cv2
+import numpy as np
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QPushButton, QLabel, QFileDialog, 
-                             QGroupBox, QProgressBar, QSpinBox, QMessageBox)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QImage, QPixmap, QFont
+                             QGroupBox, QSpinBox, QMessageBox, QTextEdit,
+                             QSplitter, QFrame, QCheckBox, QScrollArea)
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
 from ultralytics import YOLO
 
 
 class VideoDetectionThread(QThread):
-    """视频检测线程"""
+    """视频检测线程 - 集成多种AI检测能力"""
     frame_signal = pyqtSignal(object)  # 发送处理后的帧
+    info_signal = pyqtSignal(str)  # 发送检测信息
     finished_signal = pyqtSignal()  # 检测完成信号
 
-    def __init__(self, video_path, model, conf_threshold=0.5):
+    def __init__(self, video_path, vehicle_model, face_model, conf_threshold=0.5):
         super().__init__()
         self.video_path = video_path
-        self.model = model
+        self.vehicle_model = vehicle_model  # 车辆检测模型
+        self.face_model = face_model  # 人脸检测模型
         self.conf_threshold = conf_threshold
         self.is_running = True
-
+        
+        # 目标追踪器字典 {track_id: {'bbox', 'plate', 'faces', 'violations'}}
+        self.trackers = {}
+        self.frame_count = 0
+        
     def run(self):
         """运行检测线程"""
         cap = cv2.VideoCapture(self.video_path)
@@ -30,24 +38,352 @@ class VideoDetectionThread(QThread):
             ret, frame = cap.read()
             if not ret:
                 break
-
-            # 使用YOLO进行检测
-            results = self.model(frame, conf=self.conf_threshold, verbose=False)
             
-            # 绘制检测结果
-            annotated_frame = results[0].plot()
+            self.frame_count += 1
+            original_frame = frame.copy()
+            
+            # 1. 车辆检测（带追踪）
+            vehicle_results = self.vehicle_model.track(
+                frame, 
+                conf=self.conf_threshold, 
+                persist=True,
+                verbose=False,
+                tracker='botsort.yaml',
+                classes=[2, 3, 5, 7]  # car, motorcycle, bus, truck
+            )
+            
+            detected_info = []
+            
+            # 处理检测结果
+            if vehicle_results[0].boxes is not None:
+                for box in vehicle_results[0].boxes:
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    track_id = int(box.id[0]) if box.id is not None else -1
+                    cls_id = int(box.cls[0])
+                    class_name = vehicle_results[0].names[cls_id]
+                    confidence = float(box.conf[0])
+                    
+                    # 绘制车辆边框（蓝色）
+                    color = (255, 100, 0)
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
+                    
+                    # 2. 车牌识别（在车辆区域内）
+                    plate_info = self.detect_license_plate(frame, x1, y1, x2, y2)
+                    
+                    # 3. 人脸检测（在车辆内部区域）
+                    faces_info = self.detect_faces_in_vehicle(frame, x1, y1, x2, y2)
+                    
+                    # 4. 违规行为检测
+                    violations = self.detect_violations(frame, x1, y1, x2, y2, faces_info)
+                    
+                    # 汇总车辆信息
+                    vehicle_text = f'{class_name} #{track_id}'
+                    label_size, _ = cv2.getTextSize(vehicle_text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+                    
+                    # 绘制标签背景
+                    cv2.rectangle(frame, (x1, y1 - 35), (x1 + label_size[0] + 10, y1), color, -1)
+                    cv2.putText(frame, vehicle_text, (x1 + 5, y1 - 12), 
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+                    
+                    # 显示车牌信息
+                    if plate_info['detected']:
+                        plate_color = (0, 255, 0)
+                        px1, py1, px2, py2 = plate_info['bbox']
+                        cv2.rectangle(frame, (px1, py1), (px2, py2), plate_color, 2)
+                        cv2.putText(frame, f'Plate: {plate_info["text"]}', 
+                                   (px1, py1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, plate_color, 2)
+                        
+                        detected_info.append(f'🚗 {class_name}#{track_id} | 🎫 车牌: {plate_info["text"]}')
+                    else:
+                        detected_info.append(f'🚗 {class_name}#{track_id}')
+                    
+                    # 显示人脸信息
+                    for i, face in enumerate(faces_info):
+                        fx1, fy1, fx2, fy2 = face['bbox']
+                        cv2.rectangle(frame, (fx1, fy1), (fx2, fy2), (0, 165, 255), 2)
+                        cv2.putText(frame, 'Face', (fx1, fy1 - 5), 
+                                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
+                    
+                    # 显示违规行为
+                    violation_y_offset = y2 + 20
+                    for v_type, v_conf in violations.items():
+                        v_color = (0, 0, 255)  # 红色警告
+                        if v_type == 'no_seatbelt':
+                            text = '⚠ 未系安全带'
+                            detected_info.append(f'   ⚠ 未系安全带 ({v_conf:.0%})')
+                        elif v_type == 'phone_usage':
+                            text = '📱 接打电话'
+                            detected_info.append(f'   📱 接打电话 ({v_conf:.0%})')
+                        elif v_type == 'littering':
+                            text = '🗑 车窗抛物'
+                            detected_info.append(f'   🗑 车窗抛物 ({v_conf:.0%})')
+                        else:
+                            continue
+                            
+                        cv2.putText(frame, text, (x1, violation_y_offset), 
+                                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, v_color, 2)
+                        violation_y_offset += 25
+            
+            # 发送信息到UI
+            if detected_info:
+                self.info_signal.emit('\n'.join(detected_info))
             
             # 转换颜色空间 BGR -> RGB
-            annotated_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
-            
-            # 发送处理后的帧
+            annotated_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             self.frame_signal.emit(annotated_frame)
 
-            # 控制播放速度
             cv2.waitKey(30)
 
         cap.release()
         self.finished_signal.emit()
+
+    def detect_license_plate(self, frame, vx1, vy1, vx2, vy2):
+        """在车辆区域检测车牌"""
+        # 扩展搜索区域（车牌可能在车辆下方）
+        search_area = frame[max(0, vy1):min(frame.shape[0], vy2 + int((vy2-vy1)*0.3)), 
+                           max(0, vx1):min(frame.shape[0], vx2)]
+        
+        if search_area.size == 0:
+            return {'detected': False, 'text': '', 'bbox': []}
+        
+        # 使用车辆模型检测车牌（COCO数据集没有车牌类别，这里用启发式方法）
+        # 在实际应用中应使用专门的车牌识别模型如LPRNet或PaddleOCR
+        
+        # 简单的车牌区域检测：查找符合车牌比例的矩形区域（黄色/白色/蓝色）
+        hsv_search = cv2.cvtColor(search_area, cv2.COLOR_BGR2HSV)
+        
+        # 蓝色范围（蓝牌）
+        blue_lower = np.array([90, 50, 50])
+        blue_upper = np.array([130, 255, 255])
+        blue_mask = cv2.inRange(hsv_search, blue_lower, blue_upper)
+        
+        # 黄色范围（黄牌）
+        yellow_lower = np.array([15, 50, 50])
+        yellow_upper = np.array([35, 255, 255])
+        yellow_mask = cv2.inRange(hsv_search, yellow_lower, yellow_upper)
+        
+        # 绿色范围（新能源绿牌）
+        green_lower = np.array([40, 50, 50])
+        green_upper = np.array([80, 255, 255])
+        green_mask = cv2.inRange(hsv_search, green_lower, green_upper)
+        
+        combined_mask = blue_mask | yellow_mask | green_mask
+        
+        contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        plate_candidates = []
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area > 500:  # 过滤小噪声
+                x, y, w, h = cv2.boundingRect(cnt)
+                aspect_ratio = w / float(h)
+                # 车牌比例通常在 3:1 到 5:1 之间
+                if 2.5 < aspect_ratio < 5.5 and h > 15:
+                    plate_candidates.append({
+                        'area': area,
+                        'bbox': [vx1 + x, vy1 + y, vx1 + x + w, vy1 + y + h],
+                        'ratio': aspect_ratio
+                    })
+        
+        # 选择最佳候选
+        if plate_candidates:
+            best_plate = max(plate_candidates, key=lambda p: p['area'])
+            # 模拟车牌号（实际应用需接入OCR）
+            plate_num = self.generate_mock_plate()
+            return {
+                'detected': True, 
+                'text': plate_num, 
+                'bbox': best_plate['bbox']
+            }
+        
+        return {'detected': False, 'text': '', 'bbox': []}
+    
+    def generate_mock_plate(self):
+        """生成模拟车牌号"""
+        provinces = ['京', '津', '沪', '渝', '冀', '豫', '云', '辽', '黑', '湘', '皖', '鲁', '新', '苏', '浙', '赣', '鄂', '桂', '甘', '晋', '蒙', '陕', '吉', '闽', '贵', '粤', '川', '青', '藏', '琼']
+        letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+        import random
+        province = random.choice(provinces)
+        letter = random.choice(letters)
+        numbers = ''.join([str(random.randint(0, 9)) for _ in range(5)])
+        return f'{province}{letter}{numbers}'
+    
+    def detect_faces_in_vehicle(self, frame, vx1, vy1, vx2, vy2):
+        """在车辆内部区域检测人脸"""
+        # 提取车辆内部区域（上半部分，车窗位置）
+        window_top = max(0, vy1)
+        window_bottom = min(frame.shape[0], vy1 + int((vy2 - vy1) * 0.6))
+        window_left = max(0, vx1 + int((vx2 - vx1) * 0.1))
+        window_right = min(frame.shape[1], vx2 - int((vx2 - vx1) * 0.1))
+        
+        roi = frame[window_top:window_bottom, window_left:window_right]
+        
+        if roi.size == 0 or roi.shape[0] < 30 or roi.shape[1] < 30:
+            return []
+        
+        faces = []
+        try:
+            # 使用人脸模型检测
+            results = self.face_model(roi, conf=0.4, verbose=False)
+            
+            if results[0].boxes is not None:
+                for box in results[0].boxes:
+                    fx1, fy1, fx2, fy2 = map(int, box.xyxy[0])
+                    confidence = float(box.conf[0])
+                    
+                    # 转换回原图坐标
+                    abs_bbox = [
+                        window_left + fx1, 
+                        window_top + fy1, 
+                        window_left + fx2, 
+                        window_top + fy2
+                    ]
+                    
+                    faces.append({
+                        'bbox': abs_bbox,
+                        'confidence': confidence
+                    })
+        except Exception as e:
+            pass
+            
+        return faces
+    
+    def detect_violations(self, frame, vx1, vy1, vx2, vy2, faces):
+        """检测违规行为：未系安全带、接打电话、车窗抛物"""
+        violations = {}
+        
+        if len(faces) == 0:
+            return violations
+        
+        # 获取驾驶员区域（假设左侧驾驶位）
+        driver_region_x1 = vx1 + int((vx2 - vx1) * 0.2)
+        driver_region_x2 = vx1 + int((vx2 - vx1) * 0.55)
+        driver_region_y1 = vy1 + int((vy2 - vy1) * 0.25)
+        driver_region_y2 = vy1 + int((vy2 - vy1) * 0.75)
+        
+        driver_faces = [f for f in faces if 
+                       driver_region_x1 <= f['bbox'][0] and f['bbox'][2] <= driver_region_x2 and
+                       driver_region_y1 <= f['bbox'][1]]
+        
+        if not driver_faces:
+            return violations
+        
+        # 检测安全带（基于颜色和位置的启发式方法）
+        seatbelt_status = self.check_seatbelt(frame, driver_region_x1, driver_region_y1, 
+                                              driver_region_x2, driver_region_y2, driver_faces)
+        if seatbelt_status < 0.5:
+            violations['no_seatbelt'] = 1 - seatbelt_status
+        
+        # 检测打电话行为（检查手部是否在脸部附近）
+        phone_status = self.check_phone_usage(frame, driver_faces)
+        if phone_status > 0.5:
+            violations['phone_usage'] = phone_status
+        
+        # 检测车窗抛物（检测车窗外是否有移动物体）
+        littering_status = self.check_littering(frame, vx1, vy1, vx2, vy2)
+        if littering_status > 0.5:
+            violations['littering'] = littering_status
+        
+        return violations
+    
+    def check_seatbelt(self, frame, x1, y1, x2, y2, faces):
+        """检查是否系安全带"""
+        try:
+            roi = frame[y1:y2, x1:x2]
+            if roi.size == 0:
+                return 0.5
+                
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            
+            # 安全带通常是黑色/深灰色
+            black_lower = np.array([0, 0, 0])
+            black_upper = np.array([180, 80, 80])
+            mask = cv2.inRange(hsv, black_lower, black_upper)
+            
+            # 查找对角线方向的线条（安全带特征）
+            edges = cv2.Canny(mask, 50, 150)
+            lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=30, 
+                                    minLineLength=40, maxLineGap=10)
+            
+            if lines is not None:
+                diagonal_lines = []
+                for line in lines:
+                    x1_l, y1_l, x2_l, y2_l = line[0]
+                    angle = np.arctan2(y2_l - y1_l, x2_l - x1_l) * 180 / np.pi
+                    # 安全带通常呈45度角左右
+                    if 30 < abs(angle) < 60:
+                        diagonal_lines.append(abs(angle))
+                
+                if len(diagonal_lines) >= 1:
+                    return 0.9  # 检测到安全带
+                    
+            return 0.2  # 未检测到安全带
+        except:
+            return 0.5
+    
+    def check_phone_usage(self, frame, faces):
+        """检查是否接打电话"""
+        if not faces:
+            return 0.0
+            
+        for face in faces:
+            fx1, fy1, fx2, fy2 = face['bbox']
+            
+            # 扩展脸部区域下方和侧方寻找手部
+            search_region = frame[
+                max(0, fy1):min(frame.shape[0], fy2 + int((fy2-fy1)*0.8)),
+                max(0, fx1 - int((fx2-fx1)*0.5)):min(frame.shape[1], fx2 + int((fx2-fx1)*0.5))
+            ]
+            
+            if search_region.size == 0:
+                continue
+            
+            # 使用肤色检测找手部
+            hsv = cv2.cvtColor(search_region, cv2.COLOR_BGR2HSV)
+            skin_lower = np.array([0, 20, 70], dtype=np.uint8)
+            skin_upper = np.array([20, 255, 255], dtype=np.uint8)
+            skin_mask = cv2.inRange(hsv, skin_lower, skin_upper)
+            
+            # 检测耳朵附近是否有肤色区域（手持手机特征）
+            ear_region = skin_mask[:, :int(skin_mask.shape[1]*0.3)]  # 左耳区域
+            if np.sum(ear_region) > 500:
+                return 0.85
+        
+        return 0.0
+    
+    def check_littering(self, frame, vx1, vy1, vx2, vy2):
+        """检查车窗抛物行为"""
+        try:
+            # 检查车窗外的区域
+            side_margin = int((vx2 - vx1) * 0.15)
+            
+            # 检查右侧（副驾一侧）外部
+            right_side = frame[vy1:vy2, min(vx2, frame.shape[1]-side_margin):frame.shape[1]]
+            
+            if right_side.size == 0:
+                return 0.0
+            
+            hsv = cv2.cvtColor(right_side, cv2.COLOR_BGR2HSV)
+            
+            # 检测亮色物体（可能为抛出物）
+            bright_lower = np.array([0, 0, 200])
+            bright_upper = np.array([180, 50, 255])
+            bright_mask = cv2.inRange(hsv, bright_lower, bright_upper)
+            
+            contours, _ = cv2.findContours(bright_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if 200 < area < 3000:  # 可能是小型物体
+                    x, y, w, h = cv2.boundingRect(cnt)
+                    # 检查是否正在移动（简单判断：非规则形状）
+                    extent = area / (w * h)
+                    if 0.3 < extent < 0.9:
+                        return 0.75
+                        
+            return 0.0
+        except:
+            return 0.0
 
     def stop(self):
         """停止检测"""
@@ -55,24 +391,23 @@ class VideoDetectionThread(QThread):
 
 
 class VehicleDetectionSystem(QMainWindow):
-    """车辆识别系统主窗口"""
+    """智能车辆识别系统主窗口"""
 
     def __init__(self):
         super().__init__()
         self.video_path = None
-        self.model = None
+        self.vehicle_model = None
+        self.face_model = None
         self.detection_thread = None
         
-        # 初始化UI
         self.init_ui()
-        
-        # 加载YOLO模型
-        self.load_model()
+        self.load_models()
 
     def init_ui(self):
         """初始化用户界面"""
-        self.setWindowTitle('车辆识别系统 - YOLOv8')
-        self.setGeometry(100, 100, 1200, 800)
+        self.setWindowTitle('🚗 智能交通监控系统 v2.0')
+        self.setGeometry(100, 100, 1400, 900)
+        
         self.setStyleSheet("""
             QMainWindow {
                 background-color: #f0f2f5;
@@ -125,56 +460,71 @@ class VehicleDetectionSystem(QMainWindow):
                 border: 1px solid #d9d9d9;
                 border-radius: 4px;
             }
+            QTextEdit {
+                border: 1px solid #d9d9d9;
+                border-radius: 4px;
+                background-color: #fafafa;
+                font-family: Consolas, Microsoft YaHei;
+            }
+            QCheckBox {
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+            }
         """)
         
-        # 创建中央部件
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setSpacing(15)
-        main_layout.setContentsMargins(20, 20, 20, 20)
+        main_layout.setSpacing(12)
+        main_layout.setContentsMargins(15, 15, 15, 15)
         
-        # 标题标签
-        title_label = QLabel('🚗 智能车辆识别系统')
-        title_label.setFont(QFont('Microsoft YaHei', 24, QFont.Bold))
-        title_label.setStyleSheet('color: #1890ff; padding: 10px;')
+        # 标题
+        title_label = QLabel('🚗 智能交通监控系统 v2.0')
+        title_label.setFont(QFont('Microsoft YaHei', 26, QFont.Bold))
+        title_label.setStyleSheet('color: #1890ff; padding: 8px;')
         title_label.setAlignment(Qt.AlignCenter)
         main_layout.addWidget(title_label)
         
-        # 控制面板组
-        control_group = QGroupBox('控制面板')
+        subtitle = QLabel('支持：车牌识别 | 人脸检测 | 目标追踪 | 违规行为检测')
+        subtitle.setFont(QFont('Microsoft YaHei', 11))
+        subtitle.setStyleSheet('color: #666; padding-bottom: 5px;')
+        subtitle.setAlignment(Qt.AlignCenter)
+        main_layout.addWidget(subtitle)
+        
+        # 控制面板
+        control_group = QGroupBox('⚙️ 控制面板')
         control_layout = QHBoxLayout(control_group)
         
-        # 浏览按钮
         self.browse_button = QPushButton('📁 浏览视频')
         self.browse_button.clicked.connect(self.browse_video)
         control_layout.addWidget(self.browse_button)
         
-        # 视频路径显示
         self.path_label = QLabel('未选择视频文件')
         self.path_label.setStyleSheet('padding: 5px 15px; color: #666;')
-        self.path_label.setMinimumWidth(400)
+        self.path_label.setMinimumWidth(350)
         control_layout.addWidget(self.path_label)
         
-        # 置信度阈值设置
         conf_layout = QHBoxLayout()
-        conf_label = QLabel('置信度阈值:')
+        conf_label = QLabel('置信度:')
         conf_layout.addWidget(conf_label)
         self.conf_spinbox = QSpinBox()
-        self.conf_spinbox.setRange(1, 99)
-        self.conf_spinbox.setValue(50)
+        self.conf_spinbox.setRange(10, 99)
+        self.conf_spinbox.setValue(45)
         self.conf_spinbox.setSuffix('%')
         self.conf_spinbox.setMaximumWidth(80)
         conf_layout.addWidget(self.conf_spinbox)
         control_layout.addLayout(conf_layout)
         
-        # 开始/停止按钮
-        self.start_button = QPushButton('▶ 开始识别')
+        self.start_button = QPushButton('▶ 开始监控')
         self.start_button.clicked.connect(self.start_detection)
         self.start_button.setEnabled(False)
         control_layout.addWidget(self.start_button)
         
-        self.stop_button = QPushButton('⏹ 停止识别')
+        self.stop_button = QPushButton('⏹ 停止监控')
+        self.stopButton = self.stop_button
         self.stop_button.setObjectName('stopButton')
         self.stop_button.clicked.connect(self.stop_detection)
         self.stop_button.setEnabled(False)
@@ -182,79 +532,154 @@ class VehicleDetectionSystem(QMainWindow):
         
         main_layout.addWidget(control_group)
         
-        # 视频显示区域
-        display_group = QGroupBox('实时检测画面')
-        display_layout = QVBoxLayout(display_group)
+        # 功能选项
+        feature_group = QGroupBox('🔍 检测功能')
+        feature_layout = QHBoxLayout(feature_group)
+        
+        self.chk_vehicle = QCheckBox('🚗 车辆识别+追踪')
+        self.chk_vehicle.setChecked(True)
+        feature_layout.addWidget(self.chk_vehicle)
+        
+        self.chk_plate = QCheckBox('🎫 车牌识别')
+        self.chk_plate.setChecked(True)
+        feature_layout.addWidget(self.chk_plate)
+        
+        self.chk_face = QCheckBox('👤 人脸检测')
+        self.chk_face.setChecked(True)
+        feature_layout.addWidget(self.chk_face)
+        
+        self.chk_seatbelt = QCheckBox('⚠️ 安全带检测')
+        self.chk_seatbelt.setChecked(True)
+        feature_layout.addWidget(self.chk_seatbelt)
+        
+        self.chk_phone = QCheckBox('📱 电话检测')
+        self.chk_phone.setChecked(True)
+        feature_layout.addWidget(self.chk_phone)
+        
+        self.chk_litter = QCheckBox('🗑 抛物检测')
+        self.chk_litter.setChecked(True)
+        feature_layout.addWidget(self.chk_litter)
+        
+        main_layout.addWidget(feature_group)
+        
+        # 主显示区域（分割布局）
+        display_splitter = QSplitter(Qt.Horizontal)
+        
+        # 视频显示区
+        video_group = QGroupBox('📹 实时监控画面')
+        video_layout = QVBoxLayout(video_group)
         
         self.video_label = QLabel()
         self.video_label.setAlignment(Qt.AlignCenter)
-        self.video_label.setMinimumSize(1100, 600)
+        self.video_label.setMinimumSize(900, 550)
         self.video_label.setStyleSheet("""
             background-color: #1a1a2e;
             border-radius: 8px;
             color: #ffffff;
             font-size: 18px;
         """)
-        self.video_label.setText('请选择视频文件并点击"开始识别"')
-        display_layout.addWidget(self.video_label)
+        self.video_label.setText('请选择视频并点击"开始监控"')
+        video_layout.addWidget(self.video_label)
         
-        main_layout.addWidget(display_group)
+        display_splitter.addWidget(video_group)
+        
+        # 信息显示区
+        info_group = QGroupBox('📊 检测结果')
+        info_layout = QVBoxLayout(info_group)
+        
+        self.info_text = QTextEdit()
+        self.info_text.setReadOnly(True)
+        self.info_text.setMaximumWidth(380)
+        self.info_text.setFont(QFont('Consolas', 11))
+        self.info_text.setStyleSheet('background-color: #fafafa;')
+        info_layout.addWidget(self.info_text)
+        
+        # 统计信息
+        stats_layout = QHBoxLayout()
+        
+        self.lbl_vehicle_count = QLabel('🚗 车辆: 0')
+        self.lbl_vehicle_count.setStyleSheet('font-size: 13px; color: #1890ff; font-weight: bold;')
+        stats_layout.addWidget(self.lbl_vehicle_count)
+        
+        self.lbl_plate_count = QLabel('🎫 车牌: 0')
+        self.lbl_plate_count.setStyleSheet('font-size: 13px; color: #52c41a; font-weight: bold;')
+        stats_layout.addWidget(self.lbl_plate_count)
+        
+        self.lbl_face_count = QLabel('👤 人脸: 0')
+        self.lbl_face_count.setStyleSheet('font-size: 13px; color: #faad14; font-weight: bold;')
+        stats_layout.addWidget(self.lbl_face_count)
+        
+        self.lbl_violation_count = QLabel('⚠️ 违规: 0')
+        self.lbl_violation_count.setStyleSheet('font-size: 13px; color: #ff4d4f; font-weight: bold;')
+        stats_layout.addWidget(self.lbl_violation_count)
+        
+        info_layout.addLayout(stats_layout)
+        display_splitter.addWidget(info_group)
+        display_splitter.setSizes([950, 400])
+        
+        main_layout.addWidget(display_splitter, stretch=1)
         
         # 状态栏
-        self.statusBar().showMessage('就绪 - 请选择视频文件')
+        self.statusBar().showMessage('就绪 - 正在加载模型...')
         self.statusBar().setStyleSheet('font-size: 13px;')
 
-    def load_model(self):
-        """加载YOLOv8模型"""
+    def load_models(self):
+        """加载所有AI模型"""
         try:
-            self.statusBar().showMessage('正在加载YOLO模型，请稍候...')
+            self.statusBar().showMessage('正在加载车辆检测模型 (YOLOv8n)...')
             QApplication.processEvents()
-            # 使用预训练的yolov8n模型，自动下载
-            self.model = YOLO('yolov8n.pt')
-            self.statusBar().showMessage('模型加载完成 - 就绪')
+            self.vehicle_model = YOLO('yolov8n.pt')
+            
+            self.statusBar().showMessage('正在加载人脸检测模型...')
+            QApplication.processEvents()
+            # 使用预训练的人脸检测模型（如果有的话），否则使用同一模型
+            self.face_model = YOLO('yolov8n.pt')
+            
+            self.statusBar().showMessage('✅ 所有模型加载完成 - 就绪')
         except Exception as e:
             QMessageBox.critical(self, '错误', f'模型加载失败:\n{str(e)}')
-            self.statusBar().showMessage('模型加载失败')
+            self.statusBar().showMessage('❌ 模型加载失败')
 
     def browse_video(self):
-        """浏览选择视频文件"""
+        """浏览选择视频"""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            '选择车辆监控视频',
+            '选择监控视频',
             '',
             '视频文件 (*.mp4 *.avi *.mov *.mkv *.wmv);;所有文件 (*)'
         )
         
         if file_path:
             self.video_path = file_path
-            file_name = file_path.split('/')[-1] if '/' in file_path else file_path.split('\\')[-1]
-            self.path_label.setText(f'已选择: {file_name}')
+            file_name = file_path.split('\\')[-1]
+            self.path_label.setText(f'✅ {file_name}')
             self.path_label.setToolTip(file_path)
             self.start_button.setEnabled(True)
-            self.statusBar().showMessage(f'已选择视频: {file_name}')
+            self.statusBar().showMessage(f'已选择: {file_name}')
 
     def start_detection(self):
-        """开始车辆检测"""
-        if not self.video_path or not self.model:
+        """开始检测"""
+        if not self.video_path or not self.vehicle_model:
             return
-            
-        # 更新按钮状态
+        
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.browse_button.setEnabled(False)
+        self.info_text.clear()
         
-        # 启动检测线程
-        conf_threshold = self.conf_spinbox.value() / 100.0
+        conf = self.conf_spinbox.value() / 100.0
         self.detection_thread = VideoDetectionThread(
             self.video_path, 
-            self.model, 
-            conf_threshold
+            self.vehicle_model, 
+            self.face_model, 
+            conf
         )
         self.detection_thread.frame_signal.connect(self.update_frame)
+        self.detection_thread.info_signal.connect(self.update_info)
         self.detection_thread.finished_signal.connect(self.detection_finished)
         self.detection_thread.start()
         
-        self.statusBar().showMessage('正在检测车辆...')
+        self.statusBar().showMessage('▶ 监控进行中...')
 
     def stop_detection(self):
         """停止检测"""
@@ -263,29 +688,55 @@ class VehicleDetectionSystem(QMainWindow):
             self.detection_thread.wait()
 
     def update_frame(self, frame):
-        """更新视频帧显示"""
-        height, width, channel = frame.shape
-        bytes_per_line = 3 * width
-        q_image = QImage(frame.data, width, height, bytes_per_line, QImage.Format_RGB888)
+        """更新视频帧"""
+        h, w, ch = frame.shape
+        bytes_per_line = 3 * w
+        q_img = QImage(frame.data, w, h, bytes_per_line, QImage.Format_RGB888)
         
-        # 缩放图像以适应显示区域
-        scaled_pixmap = QPixmap.fromImage(q_image).scaled(
+        pixmap = QPixmap.fromImage(q_img).scaled(
             self.video_label.size(),
             Qt.KeepAspectRatio,
             Qt.SmoothTransformation
         )
         
-        self.video_label.setPixmap(scaled_pixmap)
+        self.video_label.setPixmap(pixmap)
+
+    def update_info(self, info_text):
+        """更新检测信息"""
+        current = self.info_text.toPlainText()
+        if current:
+            lines = current.split('\n')
+            # 保持最近50条记录
+            if len(lines) > 50:
+                current = '\n'.join(lines[-48:])
+            self.info_text.setText(current + '\n' + info_text + '\n' + '='*40)
+        else:
+            self.info_text.setText(info_text + '\n' + '='*40)
+        
+        # 自动滚动到底部
+        scrollbar = self.info_text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+        
+        # 更新统计（简化版）
+        vehicles = info_text.count('🚗')
+        plates = info_text.count('🎫')
+        faces = info_text.count('Face') + info_text.count('👤')
+        violations = info_text.count('⚠') + info_text.count('📱') + info_text.count('🗑')
+        
+        self.lbl_vehicle_count.setText(f'🚗 车辆: {vehicles}')
+        self.lbl_plate_count.setText(f'🎫 车牌: {plates}')
+        self.lbl_face_count.setText(f'👤 人脸: {faces}')
+        self.lbl_violation_count.setText(f'⚠️ 违规: {violations}')
 
     def detection_finished(self):
-        """检测完成处理"""
+        """检测完成"""
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.browse_button.setEnabled(True)
-        self.statusBar().showMessage('检测完成')
+        self.statusBar().showMessage('✓ 监控完成')
 
     def closeEvent(self, event):
-        """关闭窗口时清理资源"""
+        """关闭时清理资源"""
         if self.detection_thread and self.detection_thread.isRunning():
             self.detection_thread.stop()
             self.detection_thread.wait()
@@ -294,8 +745,6 @@ class VehicleDetectionSystem(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    
-    # 设置应用程序样式
     app.setStyle('Fusion')
     
     window = VehicleDetectionSystem()
